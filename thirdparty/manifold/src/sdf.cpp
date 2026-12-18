@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
+
+#include "execution_impl.h"
 #include "hashtable.h"
 #include "impl.h"
 #include "manifold/manifold.h"
@@ -102,6 +105,16 @@ uint64_t EncodeIndex(ivec4 gridPos, ivec3 gridPow) {
          static_cast<uint64_t>(gridPos.x) << (1 + gridPow.z + gridPow.y);
 }
 
+ivec3 ComputeGridPow(ivec3 gridSize) {
+  // Equivalent to floor(log2(gridSize + 2)) + 1 for positive inputs, using
+  // integer-only and deterministic across platforms.
+  auto axisPow = [](int n) {
+    const size_t value = static_cast<size_t>(static_cast<uint32_t>(n + 2));
+    return static_cast<int>(CeilLog2(value + 1_uz));
+  };
+  return {axisPow(gridSize.x), axisPow(gridSize.y), axisPow(gridSize.z)};
+}
+
 ivec4 DecodeIndex(uint64_t idx, ivec3 gridPow) {
   ivec4 gridPos;
   gridPos.w = idx & 1;
@@ -136,6 +149,13 @@ double BoundedSDF(ivec4 gridIndex, vec3 origin, vec3 spacing, ivec3 gridSize,
   return boundDist == 0 ? std::min(d, 0.0) : d;
 }
 
+double CrossingFraction(double d0, double d1) {
+  const double delta = d0 - d1;
+  if (std::isfinite(delta)) return d0 / delta;
+  // Halving the finite endpoints keeps their difference representable.
+  return (d0 / 2) / (d0 / 2 - d1 / 2);
+}
+
 // Simplified ITP root finding algorithm - same worst-case performance as
 // bisection, better average performance.
 inline vec3 FindSurface(vec3 pos0, double d0, vec3 pos1, double d1, double tol,
@@ -153,7 +173,7 @@ inline vec3 FindSurface(vec3 pos0, double d0, vec3 pos1, double d1, double tol,
   double frac = 1;
   double biFrac = 1;
   while (frac > check) {
-    const double t = la::lerp(d0 / (d0 - d1), 0.5, k);
+    const double t = la::lerp(CrossingFraction(d0, d1), 0.5, k);
     const double r = biFrac / frac - 0.5;
     const double x = la::abs(t - 0.5) < r ? t : 0.5 - r * (t < 0.5 ? 1 : -1);
 
@@ -172,7 +192,7 @@ inline vec3 FindSurface(vec3 pos0, double d0, vec3 pos1, double d1, double tol,
     biFrac /= 2;
   }
 
-  return la::lerp(pos0, pos1, d0 / (d0 - d1));
+  return la::lerp(pos0, pos1, CrossingFraction(d0, d1));
 }
 
 /**
@@ -202,6 +222,7 @@ struct GridVert {
 struct NearSurface {
   VecView<vec3> vertPos;
   VecView<int> vertIndex;
+  VecView<uint64_t> vertKey;
   HashTableD<GridVert> gridVerts;
   VecView<const double> voxels;
   const std::function<double(vec3)> sdf;
@@ -268,6 +289,7 @@ struct NearSurface {
       if (la::all(la::less(la::abs(pos - gridPos), kS * spacing))) {
         const int idx = AtomicAdd(vertIndex[0], 1);
         vertPos[idx] = Bound(pos, origin, spacing, gridSize);
+        vertKey[idx] = index * 8 + 7;
         gridVert.movedVert = idx;
         for (int j = 0; j < 7; ++j) {
           if (gridVert.edgeVerts[j] == kCrossing) gridVert.edgeVerts[j] = idx;
@@ -285,6 +307,7 @@ struct NearSurface {
 struct ComputeVerts {
   VecView<vec3> vertPos;
   VecView<int> vertIndex;
+  VecView<uint64_t> vertKey;
   HashTableD<GridVert> gridVerts;
   VecView<const double> voxels;
   const std::function<double(vec3)> sdf;
@@ -330,6 +353,7 @@ struct ComputeVerts {
                                    Position(neighborIndex, origin, spacing),
                                    val, tol, level, sdf);
       vertPos[idx] = Bound(pos, origin, spacing, gridSize);
+      vertKey[idx] = baseKey * 8 + i;
       gridVert.edgeVerts[i] = idx;
     }
   }
@@ -432,15 +456,22 @@ namespace manifold {
  * body-centered cubic grid (two shifted cubic grids). These grid points are
  * snapped to the surface where possible to keep short edges from forming.
  *
+ * Invalid bounds or edgeLength give an empty Manifold with InvalidConstruction
+ * status.
+ *
  * @param sdf The signed-distance functor, containing this function signature:
  * `double operator()(vec3 point)`, which returns the
  * signed distance of a given point in R^3. Positive values are inside,
  * negative outside. There is no requirement that the function be a true
  * distance, or even continuous.
- * @param bounds An axis-aligned box that defines the extent of the grid.
+ * @param bounds An axis-aligned box that defines the extent of the grid. It
+ * must be finite with min <= max, or be the default Box, which is the bounding
+ * box of an empty Manifold and gives an empty Manifold with no error.
  * @param edgeLength Approximate maximum edge length of the triangles in the
- * final result. This affects grid spacing, and hence has a strong effect on
- * performance.
+ * final result. Must be positive and finite. This affects grid spacing, and
+ * hence has a strong effect on performance. Every positive-length axis has at
+ * least one grid interval, including when its extent is smaller than the edge
+ * length.
  * @param level Extract the surface at this value of your sdf; defaults to
  * zero. You can inset your mesh by using a positive value, or outset it with a
  * negative value.
@@ -456,18 +487,71 @@ namespace manifold {
 Manifold Manifold::LevelSet(std::function<double(vec3)> sdf, Box bounds,
                             double edgeLength, double level, double tolerance,
                             bool canParallel) {
+  auto pImpl = std::make_shared<Impl>();
+  pImpl->CreateLevelSet(sdf, bounds, edgeLength, level, tolerance, canParallel);
+  return Manifold(pImpl);
+}
+
+// Shared body of Manifold::LevelSet and ExecutionContext::LevelSet. Populates
+// this (empty) Impl. When ctx is non-null, the grid loops check cancel per
+// chunk and the ADVANCE_PHASE_OR_RETURN sites credit Progress(); their count
+// must equal kPhasesPerLevelSet (whose docstring enumerates the phases).
+void Manifold::Impl::CreateLevelSet(std::function<double(vec3)> sdf, Box bounds,
+                                    double edgeLength, double level,
+                                    double tolerance, bool canParallel,
+                                    ExecutionContext::Impl* ctx) {
+  MANIFOLD_BEGIN_PHASE_TIMING();
+  // Pre-cancel wins over the (potentially large) voxel allocation and the
+  // sampling pass below.
+  if (IsCancelled(ctx)) {
+    MakeEmpty(Error::Cancelled);
+    return;
+  }
+
+  if (!std::isfinite(edgeLength) || edgeLength <= 0) {
+    MakeEmpty(Error::InvalidConstruction);
+    return;
+  }
+  // The default Box is the bounding box of empty geometry, so there is no work.
+  if (bounds == Box()) {
+    if (ctx) ctx->donePhases.store(ctx->totalPhases.load());
+    return;
+  }
+  if (!bounds.IsFinite() || la::any(la::less(bounds.max, bounds.min))) {
+    MakeEmpty(Error::InvalidConstruction);
+    return;
+  }
+
   if (tolerance <= 0) {
     tolerance = std::numeric_limits<double>::infinity();
   }
 
-  auto pImpl_ = std::make_shared<Impl>();
-  auto& vertPos = pImpl_->vertPos_;
+  auto& vertPos = vertPos_;
 
   const vec3 dim = bounds.Size();
-  const ivec3 gridSize(dim / edgeLength + 1.0);
-  const vec3 spacing = dim / (vec3(gridSize - 1));
+  // Grid positions are decoded with int shifts. The voxel array holds
+  // 2^(1 + sum of gridPow) doubles, and its size in bytes must fit in 64 bits.
+  const vec3 gridSizeD = dim / edgeLength + 1.0;
+  if (la::maxelem(gridSizeD) > (1 << 28)) {
+    MakeEmpty(Error::ResultTooLarge);
+    return;
+  }
+  ivec3 gridSize(gridSizeD);
+  // A positive span needs both endpoints even when the requested spacing is
+  // larger than that span. Otherwise gridSize is 1 and spacing becomes
+  // infinite.
+  for (const int axis : {0, 1, 2}) {
+    if (dim[axis] > 0.0) gridSize[axis] = std::max(gridSize[axis], 2);
+  }
+  // A zero-span axis keeps its single point and zero spacing, so a degenerate
+  // box remains empty without passing non-finite coordinates to the callback.
+  const vec3 spacing = dim / vec3(la::max(gridSize - 1, ivec3(1)));
 
-  const ivec3 gridPow(la::log2(gridSize + 2) + 1);
+  const ivec3 gridPow = ComputeGridPow(gridSize);
+  if (1 + gridPow.x + gridPow.y + gridPow.z + 3 > 64) {
+    MakeEmpty(Error::ResultTooLarge);
+    return;
+  }
   const uint64_t maxIndex = EncodeIndex(ivec4(gridSize + 2, 1), gridPow);
 
   // Parallel policies violate will crash language runtimes with runtime locks
@@ -478,25 +562,45 @@ Manifold Manifold::LevelSet(std::function<double(vec3)> sdf, Box bounds,
 
   const vec3 origin = bounds.min;
   Vec<double> voxels(maxIndex);
+  // Per-chunk cancel only: a cancel cannot interrupt a single in-flight user
+  // sdf evaluation, same granularity as the other eager ops.
   for_each_n(
-      pol, countAt(0_uz), maxIndex,
+      pol, countAt(0_uz), maxIndex, ctx,
       [&voxels, sdf, level, origin, spacing, gridSize, gridPow](uint64_t idx) {
         voxels[idx] = BoundedSDF(DecodeIndex(idx, gridPow) - kVoxelOffset,
                                  origin, spacing, gridSize, level, sdf);
       });
+  ADVANCE_PHASE_OR_RETURN(ctx);
 
-  size_t tableSize = std::min(
-      2 * maxIndex, static_cast<uint64_t>(10 * la::pow(maxIndex, 0.667)));
+  const uint64_t tableSizeCap =
+      static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+  const uint64_t denseTableSize64 =
+      maxIndex > tableSizeCap / 2 ? tableSizeCap : 2 * maxIndex;
+  // Level sets are sparse in the volume; cap dense sizing for large grids.
+  const uint64_t sparseTableSize64 = std::min(
+      tableSizeCap,
+      static_cast<uint64_t>(10 * std::sqrt(static_cast<double>(maxIndex))));
+  uint64_t tableSize64 = std::min(denseTableSize64, sparseTableSize64);
+  tableSize64 = std::max<uint64_t>(1, tableSize64);
+  size_t tableSize = static_cast<size_t>(tableSize64);
   HashTable<GridVert> gridVerts(tableSize);
   vertPos.resize_nofill(gridVerts.Size() * 7);
+  Vec<uint64_t> vertKey(gridVerts.Size() * 7);
 
   while (1) {
     Vec<int> index(1, 0);
-    for_each_n(pol, countAt(0_uz), EncodeIndex(ivec4(gridSize, 1), gridPow),
-               NearSurface({vertPos, index, gridVerts.D(), voxels, sdf, origin,
-                            gridSize, gridPow, spacing, level, tolerance}));
+    for_each_n(
+        pol, countAt(0_uz), EncodeIndex(ivec4(gridSize, 1), gridPow), ctx,
+        NearSurface({vertPos, index, vertKey, gridVerts.D(), voxels, sdf,
+                     origin, gridSize, gridPow, spacing, level, tolerance}));
 
     if (gridVerts.Full()) {  // Resize HashTable
+      // Skip the reallocation and the NearSurface re-run if cancel landed
+      // during this pass, before reading partial NearSurface output below.
+      if (IsCancelled(ctx)) {
+        MakeEmpty(Error::Cancelled);
+        return;
+      }
       const vec3 lastVert = vertPos[index[0] - 1];
       const uint64_t lastIndex =
           EncodeIndex(ivec4(ivec3((lastVert - origin) / spacing), 1), gridPow);
@@ -508,11 +612,15 @@ Manifold Manifold::LevelSet(std::function<double(vec3)> sdf, Box bounds,
         tableSize *= ratio;
       gridVerts = HashTable<GridVert>(tableSize);
       vertPos = Vec<vec3>(gridVerts.Size() * 7);
+      vertKey = Vec<uint64_t>(gridVerts.Size() * 7);
     } else {  // Success
+      // NearSurface counts as one phase regardless of resize iterations.
+      ADVANCE_PHASE_OR_RETURN(ctx);
       for_each_n(
-          pol, countAt(0), gridVerts.Size(),
-          ComputeVerts({vertPos, index, gridVerts.D(), voxels, sdf, origin,
-                        gridSize, gridPow, spacing, level, tolerance}));
+          pol, countAt(0), gridVerts.Size(), ctx,
+          ComputeVerts({vertPos, index, vertKey, gridVerts.D(), voxels, sdf,
+                        origin, gridSize, gridPow, spacing, level, tolerance}));
+      ADVANCE_PHASE_OR_RETURN(ctx);
       vertPos.resize(index[0]);
       break;
     }
@@ -521,16 +629,61 @@ Manifold Manifold::LevelSet(std::function<double(vec3)> sdf, Box bounds,
   Vec<ivec3> triVerts(gridVerts.Entries() * 12);  // worst case
 
   Vec<int> index(1, 0);
-  for_each_n(pol, countAt(0), gridVerts.Size(),
+  for_each_n(pol, countAt(0), gridVerts.Size(), ctx,
              BuildTris({triVerts, index, gridVerts.D(), gridPow}));
+  ADVANCE_PHASE_OR_RETURN(ctx);
   triVerts.resize(index[0]);
 
-  pImpl_->CreateHalfedges(triVerts);
-  pImpl_->CleanupTopology();
-  pImpl_->RemoveUnreferencedVerts();
-  pImpl_->Finish();
-  pImpl_->InitializeOriginal();
-  pImpl_->MarkCoplanar();
-  return Manifold(pImpl_);
+  {
+    const int numVert = vertPos.size();
+    Vec<int> vertNew2Old(numVert);
+    sequence(vertNew2Old.begin(), vertNew2Old.end());
+    stable_sort(vertNew2Old.begin(), vertNew2Old.end(),
+                [&vertKey](const int a, const int b) {
+                  return vertKey[a] < vertKey[b];
+                });
+    Vec<int> vertOld2New(numVert);
+    Vec<vec3> sortedPos(numVert);
+    for_each_n(pol, countAt(0), numVert,
+               [&vertOld2New, &sortedPos, &vertNew2Old, &vertPos](const int i) {
+                 vertOld2New[vertNew2Old[i]] = i;
+                 sortedPos[i] = vertPos[vertNew2Old[i]];
+               });
+    vertPos = std::move(sortedPos);
+    for_each_n(pol, countAt(0_uz), triVerts.size(),
+               [&triVerts, &vertOld2New](const size_t t) {
+                 const ivec3 tri(vertOld2New[triVerts[t][0]],
+                                 vertOld2New[triVerts[t][1]],
+                                 vertOld2New[triVerts[t][2]]);
+                 const int first = tri[0] < tri[1] ? (tri[0] < tri[2] ? 0 : 2)
+                                                   : (tri[1] < tri[2] ? 1 : 2);
+                 triVerts[t] = ivec3(tri[first], tri[(first + 1) % 3],
+                                     tri[(first + 2) % 3]);
+               });
+    stable_sort(triVerts.begin(), triVerts.end(),
+                [](const ivec3& a, const ivec3& b) {
+                  if (a[0] != b[0]) return a[0] < b[0];
+                  if (a[1] != b[1]) return a[1] < b[1];
+                  return a[2] < b[2];
+                });
+  }
+
+  // Finalize, lumped as one phase. (This sequence differs from the
+  // Manifold(MeshGL) ingest pipeline; do not route through that.) SortGeometry
+  // is the heavy step, so it takes ctx for cancel responsiveness like the
+  // sibling ops; its contract then requires a cancel check before its
+  // partial-on-cancel output feeds an unconditional consumer.
+  CreateHalfedges(triVerts);
+  CleanupTopology();
+  RemoveUnreferencedVerts();
+  CalculateBBox();
+  SortGeometry(ctx);
+  if (IsCancelled(ctx)) {
+    MakeEmpty(Error::Cancelled);
+    return;
+  }
+  SetFaceAndVertNormals();
+  InitializeOriginal();
+  ADVANCE_PHASE_OR_RETURN(ctx);
 }
 }  // namespace manifold

@@ -366,8 +366,6 @@ static String _export_meshgl_as_json(const manifold::MeshGL64 &p_mesh) {
 	}
 	mesh_dict["halfedgeTangent"] = halfedge_tangent;
 
-	mesh_dict["tolerance"] = p_mesh.tolerance;
-
 	String json_string = JSON::stringify(mesh_dict);
 	return json_string;
 }
@@ -431,13 +429,11 @@ static void _pack_manifold(
 	}
 	// runIndex needs an explicit end value.
 	mesh.runIndex.push_back(mesh.triVerts.size());
-	mesh.tolerance = 2 * FLT_EPSILON;
 	ERR_FAIL_COND_MSG(mesh.vertProperties.size() % mesh.numProp != 0, "Invalid vertex properties size.");
-	mesh.Merge();
 #ifdef DEV_ENABLED
 	print_verbose(_export_meshgl_as_json(mesh));
 #endif // DEV_ENABLED
-	r_manifold = manifold::Manifold(mesh);
+	r_manifold = manifold::Manifold(mesh.Merge(2 * FLT_EPSILON));
 }
 
 struct ManifoldOperation {

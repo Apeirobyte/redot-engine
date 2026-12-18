@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #pragma once
+#include "execution_impl.h"
 #include "manifold/common.h"
 #include "parallel.h"
 #include "utils.h"
@@ -71,6 +72,58 @@ constexpr inline int Node2Internal(int node) { return (node - 1) / 2; }
 constexpr inline int Internal2Node(int internal) { return internal * 2 + 1; }
 constexpr inline int Node2Leaf(int node) { return node / 2; }
 constexpr inline int Leaf2Node(int leaf) { return leaf * 2; }
+
+// A segment query keeps the same coarse bounds as a box query, then rejects
+// nodes that the segment cannot reach. In particular, a diagonal segment's
+// box can cover an entire mesh even though the segment crosses only a few
+// faces. The padding preserves the caller's tolerance at grazing hits.
+struct SegmentQuery {
+  Box bounds;
+  vec3 origin;
+  vec3 direction;
+  double padding;
+
+  bool DoesOverlap(const Box& box) const {
+    if (!box.DoesOverlap(bounds)) return false;
+    double enter = 0.0;
+    double exit = 1.0;
+    for (const int axis : {0, 1, 2}) {
+      const double low = box.min[axis] - padding;
+      const double high = box.max[axis] + padding;
+      if (direction[axis] == 0.0) {
+        if (origin[axis] < low || origin[axis] > high) return false;
+      } else {
+        double tNear = (low - origin[axis]) / direction[axis];
+        double tFar = (high - origin[axis]) / direction[axis];
+        if (tNear > tFar) std::swap(tNear, tFar);
+        if (!std::isfinite(tNear) || !std::isfinite(tFar)) continue;
+        // Outward rounding covers the coordinate and direction subtractions
+        // and division. Padding the box alone is insufficient for a very
+        // distant origin: that padding can disappear in low - origin.
+        constexpr double roundoff = 4 * std::numeric_limits<double>::epsilon();
+        const double inf = std::numeric_limits<double>::infinity();
+        tNear = std::nextafter(tNear - std::abs(tNear) * roundoff, -inf);
+        tFar = std::nextafter(tFar + std::abs(tFar) * roundoff, inf);
+        enter = std::max(enter, tNear);
+        exit = std::min(exit, tFar);
+        if (enter > exit) return false;
+      }
+    }
+    return true;
+  }
+};
+
+inline bool Overlaps(const Box& box, const Box& query) {
+  return box.DoesOverlap(query);
+}
+
+inline bool Overlaps(const Box& box, const vec3& query) {
+  return box.DoesOverlap(query);
+}
+
+inline bool Overlaps(const Box& box, const SegmentQuery& query) {
+  return query.DoesOverlap(box);
+}
 
 struct CreateRadixTree {
   VecView<int> nodeParent_;
@@ -166,8 +219,10 @@ struct FindCollision {
 
   using Local = typename Recorder::Local;
 
-  inline int RecordCollision(int node, const int queryIdx, Local& local) {
-    bool overlaps = nodeBBox_[node].DoesOverlap(f(queryIdx));
+  inline int RecordCollision(std::invoke_result_t<F, const int> query, int node,
+                             const int queryIdx, Local& local) {
+    auto box = nodeBBox_[node];
+    const bool overlaps = Overlaps(box, query);
     if (overlaps && IsLeaf(node)) {
       int leafIdx = Node2Leaf(node);
       if (!selfCollision || leafIdx != queryIdx) {
@@ -178,6 +233,13 @@ struct FindCollision {
   }
 
   void operator()(const int queryIdx) {
+    auto query = f(queryIdx);
+
+    // early exit for empty boxes
+    if constexpr (std::is_same_v<std::remove_cv_t<decltype(query)>, Box>) {
+      if (query.min.x == std::numeric_limits<double>::infinity()) return;
+    }
+
     // stack cannot overflow because radix tree has max depth 30 (Morton code) +
     // 32 (index).
     int stack[64];
@@ -185,13 +247,17 @@ struct FindCollision {
     // Depth-first search
     int node = kRoot;
     Local& local = recorder.local();
+    if (internalChildren_.empty()) {
+      RecordCollision(query, Leaf2Node(0), queryIdx, local);
+      return;
+    }
     while (1) {
       int internal = Node2Internal(node);
       int child1 = internalChildren_[internal].first;
       int child2 = internalChildren_[internal].second;
 
-      int traverse1 = RecordCollision(child1, queryIdx, local);
-      int traverse2 = RecordCollision(child2, queryIdx, local);
+      int traverse1 = RecordCollision(query, child1, queryIdx, local);
+      int traverse2 = RecordCollision(query, child2, queryIdx, local);
 
       if (!traverse1 && !traverse2) {
         if (top < 0) break;   // done
@@ -222,11 +288,6 @@ struct BuildInternalBoxes {
           nodeBBox_[internalChildren_[internal].second]);
     } while (node != kRoot);
   }
-};
-
-struct TransformBox {
-  const mat3x4 transform;
-  void operator()(Box& box) { box = box.Transform(transform); }
 };
 
 constexpr inline uint32_t SpreadBits3(uint32_t v) {
@@ -264,6 +325,7 @@ class Collider {
     ZoneScoped;
     DEBUG_ASSERT(leafBB.size() == leafMorton.size(), userErr,
                  "vectors must be the same length");
+    if (leafBB.size() == 0) return;
     int num_nodes = 2 * leafBB.size() - 1;
     // assign and allocate members
     nodeBBox_.resize_nofill(num_nodes);
@@ -276,37 +338,57 @@ class Collider {
     UpdateBoxes(leafBB);
   }
 
-  bool Transform(mat3x4 transform) {
-    ZoneScoped;
-    bool axisAligned = true;
-    for (int row : {0, 1, 2}) {
-      int count = 0;
-      for (int col : {0, 1, 2}) {
-        if (transform[col][row] == 0.0) ++count;
-      }
-      if (count != 2) axisAligned = false;
-    }
-    if (axisAligned) {
-      for_each(autoPolicy(nodeBBox_.size(), 1e5), nodeBBox_.begin(),
-               nodeBBox_.end(),
-               [transform](Box& box) { box = box.Transform(transform); });
-    }
-    return axisAligned;
+  Box GetBoundingBox() const {
+    if (nodeBBox_.empty()) return Box();
+    if (internalChildren_.empty()) return nodeBBox_[0];
+    return nodeBBox_[collider_internal::Internal2Node(0)];
+  }
+
+  Box GetLeafBox(int leaf) const {
+    return nodeBBox_[collider_internal::Leaf2Node(leaf)];
   }
 
   void UpdateBoxes(const VecView<const Box>& leafBB) {
     ZoneScoped;
     DEBUG_ASSERT(leafBB.size() == NumLeaves(), userErr,
                  "must have the same number of updated boxes as original");
+    // The tree topology stays shared with any copies; only the boxes change.
+    nodeBBox_.MakeUnique();
     // copy in leaf node Boxes
     auto leaves = StridedRange(nodeBBox_.begin(), nodeBBox_.end(), 2);
     copy(leafBB.cbegin(), leafBB.cend(), leaves.begin());
+    // A single leaf is already the root and has no parent box to update.
+    if (internalChildren_.empty()) return;
     // create global counters
     Vec<int> counter(NumInternal(), 0);
     // kernel over leaves to save internal Boxes
     for_each_n(autoPolicy(NumInternal(), 1e3), countAt(0), NumLeaves(),
                collider_internal::BuildInternalBoxes(
                    {nodeBBox_, counter, nodeParent_, internalChildren_}));
+  }
+
+  void Transform(const mat3x4& transform) {
+    ZoneScoped;
+    DEBUG_ASSERT(IsAxisAligned(transform), userErr,
+                 "transform must be axis-aligned");
+    nodeBBox_.MakeUnique();
+    for_each(autoPolicy(nodeBBox_.size()), countAt(0_uz),
+             countAt(nodeBBox_.size()), [&transform, this](size_t i) {
+               nodeBBox_[i] = nodeBBox_[i].Transform(transform);
+             });
+  }
+
+  template <const bool selfCollision = false, typename F, typename Recorder>
+  void Collisions(Recorder& recorder, F f, int n, bool parallel = true,
+                  ExecutionContext::Impl* ctx = nullptr) const {
+    ZoneScoped;
+    using collider_internal::FindCollision;
+    if (nodeBBox_.empty()) return;
+    for_each_n(parallel ? autoPolicy(n, collider_internal::kSequentialThreshold)
+                        : ExecutionPolicy::Seq,
+               countAt(0), n, ctx,
+               FindCollision<decltype(f), selfCollision, Recorder>{
+                   f, nodeBBox_, internalChildren_, recorder});
   }
 
   // This function iterates over queriesIn and calls recorder.record(queryIdx,
@@ -319,30 +401,11 @@ class Collider {
   //
   // If thread local storage is not needed, use SimpleRecorder.
   template <const bool selfCollision = false, typename T, typename Recorder>
-  void Collisions(const VecView<const T>& queriesIn, Recorder& recorder,
-                  bool parallel = true) const {
-    ZoneScoped;
-    using collider_internal::FindCollision;
-    if (internalChildren_.empty()) return;
+  void Collisions(Recorder& recorder, const VecView<const T>& queriesIn,
+                  bool parallel = true,
+                  ExecutionContext::Impl* ctx = nullptr) const {
     auto f = [queriesIn](const int i) { return queriesIn[i]; };
-    for_each_n(parallel ? autoPolicy(queriesIn.size(),
-                                     collider_internal::kSequentialThreshold)
-                        : ExecutionPolicy::Seq,
-               countAt(0), queriesIn.size(),
-               FindCollision<decltype(f), selfCollision, Recorder>{
-                   f, nodeBBox_, internalChildren_, recorder});
-  }
-
-  template <const bool selfCollision = false, typename F, typename Recorder>
-  void Collisions(F f, int n, Recorder& recorder, bool parallel = true) const {
-    ZoneScoped;
-    using collider_internal::FindCollision;
-    if (internalChildren_.empty()) return;
-    for_each_n(parallel ? autoPolicy(n, collider_internal::kSequentialThreshold)
-                        : ExecutionPolicy::Seq,
-               countAt(0), n,
-               FindCollision<decltype(f), selfCollision, Recorder>{
-                   f, nodeBBox_, internalChildren_, recorder});
+    Collisions<selfCollision>(recorder, f, queriesIn.size(), parallel, ctx);
   }
 
   static uint32_t MortonCode(vec3 position, Box bBox) {
@@ -355,15 +418,28 @@ class Collider {
     return x * 4 + y * 2 + z;
   }
 
+  static bool IsAxisAligned(const mat3x4& transform) {
+    for (int row : {0, 1, 2}) {
+      int count = 0;
+      for (int col : {0, 1, 2}) {
+        if (transform[col][row] == 0.0) ++count;
+      }
+      if (count != 2) return false;
+    }
+    return true;
+  }
+
  private:
-  Vec<Box> nodeBBox_;
-  Vec<int> nodeParent_;
+  // Shared on copy, since Impl copies usually keep or rebuild the collider.
+  // UpdateBoxes and Transform detach nodeBBox_ before writing.
+  SharedVec<Box> nodeBBox_;
+  SharedVec<int> nodeParent_;
   // even nodes are leaves, odd nodes are internal, root is 1
-  Vec<std::pair<int, int>> internalChildren_;
+  SharedVec<std::pair<int, int>> internalChildren_;
 
   size_t NumInternal() const { return internalChildren_.size(); };
   size_t NumLeaves() const {
-    return internalChildren_.empty() ? 0 : (NumInternal() + 1);
+    return nodeBBox_.empty() ? 0 : (NumInternal() + 1);
   };
 };
 

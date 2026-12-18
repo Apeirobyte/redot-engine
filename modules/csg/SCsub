@@ -22,6 +22,7 @@ thirdparty_sources = [
     "src/face_op.cpp",
     "src/impl.cpp",
     "src/manifold.cpp",
+    "src/minkowski.cpp",
     "src/polygon.cpp",
     "src/properties.cpp",
     "src/quickhull.cpp",
